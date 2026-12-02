@@ -13,11 +13,14 @@ import android.os.Bundle
 import android.view.View
 import android.widget.RemoteViews
 import org.json.JSONObject
+import java.util.Calendar
+import kotlin.concurrent.thread
 
 class WidgetProvider : AppWidgetProvider() {
 
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
         Widgets.updateAll(context)
+        refreshWeatherIfStale(context)
     }
 
     override fun onAppWidgetOptionsChanged(
@@ -44,9 +47,26 @@ class WidgetProvider : AppWidgetProvider() {
             Intent.ACTION_MY_PACKAGE_REPLACED,
             Intent.ACTION_TIME_CHANGED,
             Intent.ACTION_TIMEZONE_CHANGED,
-            Intent.ACTION_LOCALE_CHANGED -> Widgets.updateAll(context)
+            Intent.ACTION_LOCALE_CHANGED -> {
+                Widgets.updateAll(context)
+                refreshWeatherIfStale(context)
+            }
             Widgets.ACTION_NOOP -> Unit
             else -> super.onReceive(context, intent)
+        }
+    }
+
+    /** Weather is downloaded at most every half hour, while the receiver is kept alive. */
+    private fun refreshWeatherIfStale(context: Context) {
+        if (!Weather.stale(context)) return
+        val pending = goAsync()
+        val app = context.applicationContext
+        thread {
+            try {
+                if (Weather.refresh(app)) Widgets.updateAll(app)
+            } finally {
+                pending.finish()
+            }
         }
     }
 }
@@ -60,6 +80,7 @@ object Widgets {
     fun ids(ctx: Context): IntArray =
         AppWidgetManager.getInstance(ctx).getAppWidgetIds(ComponentName(ctx, WidgetProvider::class.java))
 
+    @Synchronized
     fun updateAll(ctx: Context) {
         val mgr = AppWidgetManager.getInstance(ctx)
         val ids = ids(ctx)
@@ -79,9 +100,10 @@ object Widgets {
         }
         val design = designId?.let { Store.get(ctx, it) }
 
+        // the design's schedule may hand this minute to another design; taps still follow the widget's own design
         val bitmap = design?.let {
             try {
-                Renderer.render(ctx, it)
+                Renderer.render(ctx, Schedule.resolve(ctx, it, Calendar.getInstance()))
             } catch (_: Throwable) {
                 null
             }

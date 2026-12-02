@@ -32,7 +32,8 @@ object Renderer {
 
     private val images = HashMap<String, CachedImage>()
 
-    fun render(ctx: Context, design: JSONObject, maxPx: Int = 1100): Bitmap {
+    @Synchronized
+    fun render(ctx: Context, design: JSONObject, maxPx: Int = 1100, atMillis: Long = 0L): Bitmap {
         val w = design.optDouble("w", 350.0).toFloat().coerceIn(20f, 2000f)
         val h = design.optDouble("h", 170.0).toFloat().coerceIn(20f, 2000f)
         val density = ctx.resources.displayMetrics.density
@@ -44,11 +45,13 @@ object Renderer {
         )
         val canvas = Canvas(bmp)
         canvas.scale(s, s)
-        val live = Live(ctx)
+        val live = Live(ctx, atMillis)
         val layers = design.optJSONArray("layers") ?: JSONArray()
         for (i in 0 until layers.length()) {
             val layer = layers.optJSONObject(i) ?: continue
             if (layer.optBoolean("hidden", false)) continue
+            // a layer can be shown only on some days or hours
+            if (!When.matches(layer.optJSONObject("when"), live.cal)) continue
             try {
                 drawLayer(ctx, canvas, layer, live)
             } catch (_: Exception) {
@@ -77,7 +80,7 @@ object Renderer {
             "rect" -> drawShape(c, l, x, y, w, h, oval = false)
             "oval" -> drawShape(c, l, x, y, w, h, oval = true)
             "text" -> drawText(c, l, x, y, w, h, live)
-            "image" -> drawImage(ctx, c, l, x, y, w, h)
+            "image" -> drawImage(ctx, c, l, x, y, w, h, live)
             "bar" -> drawBar(c, l, x, y, w, h, live)
             "ring" -> drawRing(c, l, x, y, w, h, live)
         }
@@ -230,8 +233,18 @@ object Renderer {
         return bmp
     }
 
-    private fun drawImage(ctx: Context, c: Canvas, l: JSONObject, x: Float, y: Float, w: Float, h: Float) {
-        val bmp = loadImage(ctx, l.optString("src", "")) ?: return
+    /** One photo, or several taking turns every `every` minutes (a slideshow). */
+    private fun imageName(l: JSONObject, live: Live): String {
+        val list = l.optJSONArray("srcs")
+        if (list != null && list.length() > 0) {
+            val every = l.optDouble("every", 60.0).toLong().coerceAtLeast(1L)
+            return list.optString(When.cycleIndex(live.cal, every, list.length()), "")
+        }
+        return l.optString("src", "")
+    }
+
+    private fun drawImage(ctx: Context, c: Canvas, l: JSONObject, x: Float, y: Float, w: Float, h: Float, live: Live) {
+        val bmp = loadImage(ctx, imageName(l, live)) ?: return
         val bw = bmp.width.toFloat()
         val bh = bmp.height.toFloat()
         val src: Rect

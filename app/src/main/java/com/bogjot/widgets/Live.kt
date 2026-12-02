@@ -1,18 +1,21 @@
 package com.bogjot.widgets
 
+import android.app.AlarmManager
 import android.content.Context
 import android.os.BatteryManager
 import android.text.format.DateFormat
+import org.json.JSONObject
 import java.time.LocalDate
 import java.time.temporal.ChronoUnit
 import java.util.Calendar
+import kotlin.math.roundToLong
 
 /**
- * Live values for a widget at this minute: {time}, {date}, {battery}… in texts and the progress of bars and rings.
- * The editor (app.js) has the same list — keep both in step.
+ * Live values for a widget at one moment: {time}, {date}, {battery}, {temp}… in texts and the progress
+ * of bars and rings. [atMillis] = 0 means now. The editor (render.js) has the same list — keep both in step.
  */
-class Live(ctx: Context) {
-    private val cal: Calendar = Calendar.getInstance()
+class Live(private val ctx: Context, atMillis: Long = 0L) {
+    val cal: Calendar = Calendar.getInstance().apply { if (atMillis > 0L) timeInMillis = atMillis }
     private val is24: Boolean = DateFormat.is24HourFormat(ctx)
     val battery: Int
     val charging: Boolean
@@ -22,6 +25,9 @@ class Live(ctx: Context) {
         battery = (bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 0).coerceIn(0, 100)
         charging = bm?.isCharging ?: false
     }
+
+    private val weather: JSONObject by lazy { Weather.data(ctx) }
+    private val place: JSONObject? by lazy { Weather.place(ctx) }
 
     private val hour get() = cal.get(Calendar.HOUR_OF_DAY)
     private val minute get() = cal.get(Calendar.MINUTE)
@@ -35,10 +41,35 @@ class Live(ctx: Context) {
 
     private fun two(n: Int) = n.toString().padStart(2, '0')
 
+    private fun clock(h: Int, m: Int): String =
+        if (is24) "${two(h)}:${two(m)}" else "${if (h % 12 == 0) 12 else h % 12}:${two(m)}"
+
+    private fun weatherNumber(key: String): String {
+        if (!weather.has(key)) return "–"
+        val v = weather.optDouble(key)
+        if (v.isNaN()) return "–"
+        return v.roundToLong().toString()
+    }
+
+    private fun weatherInfo(): Pair<String, String>? {
+        if (!weather.has("code")) return null
+        return Weather.info(weather.optInt("code", -1), weather.optInt("isDay", 1) == 1)
+    }
+
+    /** The next alarm set in the clock app: "07:30" within a day, else "пт 07:30"; "" when none. */
+    fun alarmText(): String {
+        val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return ""
+        val next = am.nextAlarmClock ?: return ""
+        val c = Calendar.getInstance().apply { timeInMillis = next.triggerTime }
+        val t = clock(c.get(Calendar.HOUR_OF_DAY), c.get(Calendar.MINUTE))
+        val soon = next.triggerTime - System.currentTimeMillis() < 24 * 3600_000L
+        return if (soon) t else DAYS_SHORT[(c.get(Calendar.DAY_OF_WEEK) + 5) % 7] + " " + t
+    }
+
     private fun value(key: String, arg: String): String? = when (key) {
-        "time" -> if (is24) "${two(hour)}:${two(minute)}" else "${h12()}:${two(minute)}"
-        "hh" -> if (is24) two(hour) else two(h12())
-        "h" -> if (is24) hour.toString() else h12().toString()
+        "time" -> clock(hour, minute)
+        "hh" -> if (is24) two(hour) else two(if (hour % 12 == 0) 12 else hour % 12)
+        "h" -> if (is24) hour.toString() else (if (hour % 12 == 0) 12 else hour % 12).toString()
         "mm" -> two(minute)
         "ampm" -> if (hour < 12) "AM" else "PM"
         "date" -> "$dayOfMonth ${MONTHS_GEN[month]}"
@@ -63,15 +94,19 @@ class Live(ctx: Context) {
             else -> "Доброй ночи"
         }
         "daysleft" -> try {
-            ChronoUnit.DAYS.between(LocalDate.now(), LocalDate.parse(arg.trim())).toString()
+            val today = LocalDate.of(cal.get(Calendar.YEAR), month + 1, dayOfMonth)
+            ChronoUnit.DAYS.between(today, LocalDate.parse(arg.trim())).toString()
         } catch (_: Exception) {
             "?"
         }
         "day%", "week%", "month%", "year%" -> Math.round(progress(key.dropLast(1), 0.0) * 100).toString()
+        "temp", "feels", "tmax", "tmin", "humidity", "wind" -> weatherNumber(key)
+        "weather" -> weatherInfo()?.second ?: "–"
+        "wicon" -> weatherInfo()?.first ?: ""
+        "city" -> place?.optString("name", "–") ?: "–"
+        "alarm" -> alarmText()
         else -> null
     }
-
-    private fun h12(): Int = if (hour % 12 == 0) 12 else hour % 12
 
     fun text(template: String): String = PATTERN.replace(template) { m ->
         value(m.groupValues[1], m.groupValues[2]) ?: m.value

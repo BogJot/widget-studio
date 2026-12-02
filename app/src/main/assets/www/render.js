@@ -1,4 +1,5 @@
-// Drawing a design on a canvas. Mirrors Renderer.kt and Live.kt — keep both in step.
+// Drawing a design on a canvas, live values and schedules.
+// Mirrors Renderer.kt, Live.kt, When.kt and Weather.kt — keep both sides in step.
 'use strict';
 
 const MONTHS = ['январь', 'февраль', 'март', 'апрель', 'май', 'июнь', 'июль', 'август', 'сентябрь', 'октябрь', 'ноябрь', 'декабрь'];
@@ -10,10 +11,46 @@ const Live = {
   battery: 80,
   charging: false,
   is24: true,
+  alarm: '',
+  weather: {},   // {temp, feels, tmax, tmin, humidity, wind, code, isDay, updated}
+  place: null,   // {name, label, lat, lon}
 };
 
 function two(n) { return String(n).padStart(2, '0'); }
 function cap(s) { return s ? s[0].toUpperCase() + s.slice(1) : s; }
+function num(v, def) { const n = Number(v); return Number.isFinite(n) ? n : def; }
+
+function clockText(H, M) {
+  return Live.is24 ? two(H) + ':' + two(M) : (H % 12 === 0 ? 12 : H % 12) + ':' + two(M);
+}
+
+/** Emoji and words for a WMO weather code. Same table in Weather.kt (info). */
+function weatherInfo(code, isDay) {
+  const c = Number(code);
+  if (c === 0) return [isDay ? '☀️' : '🌙', 'Ясно'];
+  if (c === 1) return [isDay ? '🌤️' : '🌙', 'Малооблачно'];
+  if (c === 2) return ['⛅', 'Облачно'];
+  if (c === 3) return ['☁️', 'Пасмурно'];
+  if (c === 45 || c === 48) return ['🌫️', 'Туман'];
+  if (c >= 51 && c <= 57) return ['🌦️', 'Морось'];
+  if (c >= 61 && c <= 67) return ['🌧️', 'Дождь'];
+  if (c >= 71 && c <= 77) return ['🌨️', 'Снег'];
+  if (c >= 80 && c <= 82) return ['🌧️', 'Ливень'];
+  if (c === 85 || c === 86) return ['🌨️', 'Снегопад'];
+  if (c >= 95) return ['⛈️', 'Гроза'];
+  return ['🌡️', '–'];
+}
+
+function weatherNumber(key) {
+  const w = Live.weather || {};
+  if (w[key] == null || !Number.isFinite(Number(w[key]))) return '–';
+  return String(Math.round(Number(w[key])));
+}
+
+function hasWeather() {
+  const w = Live.weather || {};
+  return w.code != null;
+}
 
 function liveValue(key, arg, now) {
   const H = now.getHours(), M = now.getMinutes();
@@ -21,7 +58,7 @@ function liveValue(key, arg, now) {
   const wd = (now.getDay() + 6) % 7;
   const mo = now.getMonth();
   switch (key) {
-    case 'time': return Live.is24 ? two(H) + ':' + two(M) : h12 + ':' + two(M);
+    case 'time': return clockText(H, M);
     case 'hh': return Live.is24 ? two(H) : two(h12);
     case 'h': return String(Live.is24 ? H : h12);
     case 'mm': return two(M);
@@ -55,6 +92,12 @@ function liveValue(key, arg, now) {
     }
     case 'day%': case 'week%': case 'month%': case 'year%':
       return String(Math.round(progressOf(key.slice(0, -1), 0, now) * 100));
+    case 'temp': case 'feels': case 'tmax': case 'tmin': case 'humidity': case 'wind':
+      return weatherNumber(key);
+    case 'weather': return hasWeather() ? weatherInfo(Live.weather.code, Live.weather.isDay !== 0)[1] : '–';
+    case 'wicon': return hasWeather() ? weatherInfo(Live.weather.code, Live.weather.isDay !== 0)[0] : '';
+    case 'city': return Live.place && Live.place.name ? Live.place.name : '–';
+    case 'alarm': return Live.alarm || '';
   }
   return null;
 }
@@ -89,10 +132,100 @@ function progressOf(source, fixed, now) {
   return Math.min(1, Math.max(0, p));
 }
 
+// ----- schedules (When.kt) -----
+
+function parseHM(s) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(s || '').trim());
+  if (!m) return 0;
+  return Math.min(1439, Math.max(0, (+m[1]) * 60 + (+m[2])));
+}
+
+function parseYMD(s) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s || '').trim());
+  return m ? { y: +m[1], m: +m[2], d: +m[3] } : null;
+}
+
+/** Does rule w hold at moment now? No rule = always. A 22:00–06:00 window belongs to the day it starts on. */
+function whenMatches(w, now) {
+  if (!w) return true;
+  const minute = now.getHours() * 60 + now.getMinutes();
+  let day = now;
+  if (w.allDay === false) {
+    const from = parseHM(w.from), to = parseHM(w.to);
+    if (from < to) {
+      if (minute < from || minute >= to) return false;
+    } else if (from > to) {
+      if (minute >= from) {
+        // evening part: today
+      } else if (minute < to) {
+        day = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 12);
+      } else {
+        return false;
+      }
+    }
+  }
+  return whenDayMatches(w, day);
+}
+
+function whenDayMatches(w, day) {
+  if (w.on === 'dates') {
+    const d1 = parseYMD(w.date1);
+    if (!d1) return false;
+    const d2 = parseYMD(w.date2) || d1;
+    const y = day.getFullYear(), m = day.getMonth() + 1, d = day.getDate();
+    if (w.yearly) {
+      const x = m * 100 + d, s = d1.m * 100 + d1.d, e = d2.m * 100 + d2.d;
+      return s <= e ? (x >= s && x <= e) : (x >= s || x <= e);
+    }
+    const x = y * 10000 + m * 100 + d;
+    const s = d1.y * 10000 + d1.m * 100 + d1.d, e = d2.y * 10000 + d2.m * 100 + d2.d;
+    return s <= e ? (x >= s && x <= e) : (x >= e && x <= s);
+  }
+  if (!Array.isArray(w.days)) return true;
+  return w.days.indexOf((day.getDay() + 6) % 7) >= 0;
+}
+
+/** Which of n items is up when they take turns every periodMin minutes, counted on local time. */
+function cycleIndex(now, periodMin, n) {
+  if (n <= 1) return 0;
+  const p = Math.max(1, Math.floor(periodMin));
+  const localMin = Math.floor((now.getTime() - now.getTimezoneOffset() * 60000) / 60000);
+  const k = Math.floor(localMin / p);
+  return ((k % n) + n) % n;
+}
+
+/** The design a widget shows at `now`: first matching rule, else the round, else the design itself. */
+function resolveDesign(d, now, lookup) {
+  const sch = d && d.schedule;
+  if (!sch) return { design: d, via: 'self' };
+  const get = (id) => (!id ? null : id === d.id ? d : lookup(id));
+  const rules = Array.isArray(sch.rules) ? sch.rules : [];
+  for (let i = 0; i < rules.length; i++) {
+    const r = rules[i];
+    if (!r || r.off) continue;
+    if (!whenMatches(r.when || null, now)) continue;
+    const t = get(r.design);
+    if (!t) continue;
+    return { design: t, via: 'rule', index: i };
+  }
+  const rot = sch.rotate;
+  if (rot && rot.on) {
+    const list = (Array.isArray(rot.designs) ? rot.designs : []).map(get).filter(Boolean);
+    if (list.length) {
+      const unit = rot.unit === 'hour' ? 60 : rot.unit === 'day' ? 1440 : 1;
+      const k = cycleIndex(now, Math.max(1, Math.floor(num(rot.every, 10))) * unit, list.length);
+      return { design: list[k], via: 'rotate', index: k };
+    }
+  }
+  return { design: d, via: 'self' };
+}
+
 // ----- drawing -----
 
 const ImageCache = {};
 let onImageLoaded = null;
+
+function imageUrl(name) { return (window.IMG_BASE || '/img/') + encodeURIComponent(name); }
 
 function getImage(name) {
   if (!name) return null;
@@ -101,12 +234,10 @@ function getImage(name) {
     const img = new Image();
     e = ImageCache[name] = { img, ok: false };
     img.onload = () => { e.ok = true; if (onImageLoaded) onImageLoaded(); };
-    img.src = (window.IMG_BASE || '/img/') + encodeURIComponent(name);
+    img.src = imageUrl(name);
   }
   return e.ok ? e.img : null;
 }
-
-function num(v, def) { const n = Number(v); return Number.isFinite(n) ? n : def; }
 
 function gradientLine(angle, x, y, w, h) {
   const r = angle * Math.PI / 180, dx = Math.cos(r), dy = Math.sin(r);
@@ -155,19 +286,33 @@ const FONT_FAMILIES = {
   casual: 'casual, "Comic Sans MS", cursive',
 };
 
-/** Draws design d onto ctx; s = canvas pixels per dp. */
-function drawDesign(ctx, d, s, now) {
+/** Is layer l on the widget at moment now (not hidden, and its "when" holds)? */
+function layerShown(l, now) {
+  return !l.hidden && whenMatches(l.when || null, now);
+}
+
+/**
+ * Draws design d onto ctx; s = canvas pixels per dp.
+ * opts.ghost = index of a layer to draw faintly even when its schedule hides it (the selected one in the editor).
+ */
+function drawDesign(ctx, d, s, now, opts) {
   now = now || new Date();
   ctx.save();
   ctx.scale(s, s);
-  for (const l of d.layers || []) {
+  const layers = d.layers || [];
+  for (let i = 0; i < layers.length; i++) {
+    const l = layers[i];
     if (l.hidden) continue;
-    try { drawLayer(ctx, l, s, now); } catch (e) { console.warn(e); }
+    let alpha = 1;
+    if (!whenMatches(l.when || null, now)) {
+      if (opts && opts.ghost === i) alpha = 0.28; else continue;
+    }
+    try { drawLayer(ctx, l, s, now, alpha); } catch (e) { console.warn(e); }
   }
   ctx.restore();
 }
 
-function drawLayer(ctx, l, s, now) {
+function drawLayer(ctx, l, s, now, alphaMul) {
   const x = num(l.x, 0), y = num(l.y, 0);
   const w = Math.max(1, num(l.w, 100)), h = Math.max(1, num(l.h, 100));
   const rot = num(l.rot, 0);
@@ -179,12 +324,12 @@ function drawLayer(ctx, l, s, now) {
     ctx.rotate(rot * Math.PI / 180);
     ctx.translate(-(x + w / 2), -(y + h / 2));
   }
-  ctx.globalAlpha = op;
+  ctx.globalAlpha = op * (alphaMul == null ? 1 : alphaMul);
   switch (l.type) {
     case 'rect': drawShape(ctx, l, x, y, w, h, false); break;
     case 'oval': drawShape(ctx, l, x, y, w, h, true); break;
     case 'text': drawText(ctx, l, x, y, w, h, s, now); break;
-    case 'image': drawImage(ctx, l, x, y, w, h); break;
+    case 'image': drawImage(ctx, l, x, y, w, h, now); break;
     case 'bar': drawBar(ctx, l, x, y, w, h, now); break;
     case 'ring': drawRing(ctx, l, x, y, w, h, now); break;
   }
@@ -252,8 +397,16 @@ function drawText(ctx, l, x, y, w, h, s, now) {
   });
 }
 
-function drawImage(ctx, l, x, y, w, h) {
-  const img = getImage(l.src);
+/** One photo, or several taking turns every `every` minutes (a slideshow). */
+function imageNameAt(l, now) {
+  if (Array.isArray(l.srcs) && l.srcs.length) {
+    return l.srcs[cycleIndex(now, Math.max(1, Math.floor(num(l.every, 60))), l.srcs.length)];
+  }
+  return l.src;
+}
+
+function drawImage(ctx, l, x, y, w, h, now) {
+  const img = getImage(imageNameAt(l, now || new Date()));
   if (!img) {
     // placeholder until a picture is chosen or loaded
     ctx.fillStyle = 'rgba(255,255,255,0.12)';

@@ -182,7 +182,61 @@ abstract class WebActivity : ComponentActivity() {
         @JavascriptInterface
         fun battery(): String {
             val live = Live(ctx)
-            return JSONObject().put("level", live.battery).put("charging", live.charging).toString()
+            return JSONObject()
+                .put("level", live.battery)
+                .put("charging", live.charging)
+                .put("alarm", live.alarmText())
+                .toString()
+        }
+
+        // ----- weather -----
+
+        @JavascriptInterface
+        fun weather(): String = JSONObject()
+            .put("place", Weather.place(ctx) ?: JSONObject.NULL)
+            .put("data", Weather.data(ctx))
+            .toString()
+
+        @JavascriptInterface
+        fun weatherSearch(query: String) {
+            thread {
+                val result = try {
+                    Weather.search(query).toString()
+                } catch (_: Exception) {
+                    "null"
+                }
+                callJs("window.App && App.onWeatherSearch($result)")
+            }
+        }
+
+        @JavascriptInterface
+        fun weatherSet(placeJson: String) {
+            val place = try {
+                JSONObject(placeJson)
+            } catch (_: Exception) {
+                return
+            }
+            Weather.setPlace(ctx, place)
+            refreshWeatherInBackground()
+        }
+
+        @JavascriptInterface
+        fun weatherRefresh() {
+            refreshWeatherInBackground()
+        }
+
+        @JavascriptInterface
+        fun weatherClear() {
+            Weather.clear(ctx)
+            Widgets.updateAll(ctx)
+        }
+
+        private fun refreshWeatherInBackground() {
+            thread {
+                val ok = Weather.refresh(ctx)
+                Widgets.updateAll(ctx)
+                callJs("window.App && App.onWeather($ok, ${weather()})")
+            }
         }
 
         @JavascriptInterface
@@ -227,9 +281,11 @@ abstract class WebActivity : ComponentActivity() {
             }
         }
 
+        /** The widget exactly as the phone draws it; [at] is a moment in ms as text, "" for now. */
         @JavascriptInterface
-        fun renderPng(json: String): String = try {
-            val bmp = Renderer.render(ctx, JSONObject(json), 900)
+        fun renderPng(json: String, at: String): String = try {
+            val atMillis = at.toDoubleOrNull()?.toLong() ?: 0L
+            val bmp = Renderer.render(ctx, JSONObject(json), 900, atMillis)
             val out = ByteArrayOutputStream()
             bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
             "data:image/png;base64," + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
